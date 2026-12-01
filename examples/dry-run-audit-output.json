@@ -1,0 +1,52 @@
+{
+  "status": "DRY_RUN_PREVIEW",
+  "timestamp": "2026-12-01T15:04:12.418Z",
+  "idempotencyKey": "thread_demo_99104:msg_demo_55201",
+  "prospectEmail": "zzz_test_jordan.vance@example.invalid",
+  "prospectTimezone": "America/Chicago",
+  "assignedAe": {
+    "ownerId": "1001",
+    "name": "Alex Rivera",
+    "email": "alex.rivera@example.invalid",
+    "timezone": "America/New_York",
+    "bookingUrl": "[https://calendar.example.invalid/book/alex-rivera](https://calendar.example.invalid/book/alex-rivera)"
+  },
+  "intent": {
+    "intent": "POSITIVE_MEETING_REQUEST",
+    "confidence": 0.97,
+    "detectedTimezone": "America/Chicago",
+    "preferredDaysOrTimes": "next week",
+    "summary": "Prospect confirmed interest and requested meeting times in CST.",
+    "isPositiveQualified": true
+  },
+  "slotsProposed": [
+    {
+      "startIso": "2026-12-02T15:00:00.000Z",
+      "endIso": "2026-12-02T15:30:00.000Z",
+      "prospectFormatted": "Wed, Dec 2, 9:00 AM - 9:30 AM CST",
+      "aeFormatted": "Wed, Dec 2, 10:00 AM - 10:30 AM EST"
+    },
+    {
+      "startIso": "2026-12-03T16:30:00.000Z",
+      "endIso": "2026-12-03T17:00:00.000Z",
+      "prospectFormatted": "Thu, Dec 3, 10:30 AM - 11:00 AM CST",
+      "aeFormatted": "Thu, Dec 3, 11:30 AM - 12:00 PM EST"
+    },
+    {
+      "startIso": "2026-12-04T19:00:00.000Z",
+      "endIso": "2026-12-04T19:30:00.000Z",
+      "prospectFormatted": "Fri, Dec 4, 1:00 PM - 1:30 PM CST",
+      "aeFormatted": "Fri, Dec 4, 2:00 PM - 2:30 PM EST"
+    }
+  ],
+  "bookingUrl": "[https://calendar.example.invalid/book/alex-rivera?timezone=America%2FChicago&email=zzz_test_jordan.vance%40example.invalid](https://calendar.example.invalid/book/alex-rivera?timezone=America%2FChicago&email=zzz_test_jordan.vance%40example.invalid)",
+  "draftId": null,
+  "draftPayload": {
+    "to": "zzz_test_jordan.vance@example.invalid",
+    "cc": "alex.rivera@example.invalid",
+    "subject": "Re: Quick question on Q1 pipeline routing",
+    "threadId": "thread_demo_99104",
+    "inReplyTo": "<demo-msg-55201@mail.example.invalid>",
+    "body": "Hi Jordan,\n\nThanks for getting back to us — I'd be glad to connect you with Alex Rivera to walk through everything.\n\nHere are 3 times that are currently open (shown in America/Chicago):\n1. Wed, Dec 2, 9:00 AM - 9:30 AM CST (Wed, Dec 2, 10:00 AM - 10:30 AM EST)\n2. Thu, Dec 3, 10:30 AM - 11:00 AM CST (Thu, Dec 3, 11:30 AM - 12:00 PM EST)\n3. Fri, Dec 4, 1:00 PM - 1:30 PM CST (Fri, Dec 4, 2:00 PM - 2:30 PM EST)\n\nIf one of those works, just reply with your preferred option or grab a spot directly on Alex Rivera's calendar here:\n[https://calendar.example.invalid/book/alex-rivera?timezone=America%2FChicago&email=zzz_test_jordan.vance%40example.invalid](https://calendar.example.invalid/book/alex-rivera?timezone=America%2FChicago&email=zzz_test_jordan.vance%40example.invalid)\n\nBest regards,"
+  }
+}
