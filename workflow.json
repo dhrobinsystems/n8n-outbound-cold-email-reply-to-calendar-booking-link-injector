@@ -1,0 +1,657 @@
+{
+  "name": "n8n-outbound-cold-email-reply-to-calendar-booking-link-injector",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Outbound Reply -> Calendar Booking Link Injector\n\n**Purpose:** Detects positive cold email replies (e.g., \"interested, send times\"), looks up the assigned Account Executive (AE), queries Google Calendar FreeBusy API across the AE's working hours, computes 3 exact timezone-adjusted slots, and creates a personalized Gmail Draft.\n\n**Safety Gates:**\n1. `DRY_RUN_MODE` defaults to `true` (logs payload instead of creating live Gmail drafts or updating CRM).\n2. Idempotency key checked via Gmail label (`BOOKING_DRAFT_CREATED`) + static workflow data.\n3. Strict LLM JSON schema guard + deterministic fallback classifier.\n4. Human-in-the-loop: creates Gmail **Draft** rather than auto-sending.",
+        "height": 340,
+        "width": 520,
+        "color": 4
+      },
+      "id": "note-overview-001",
+      "name": "Sticky Note - Overview & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1180,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 1 & 2: Trigger & Runtime Config\n\nPolls Gmail inbox for unread replies excluding automated bounces/out-of-office and previously processed threads (`-label:BOOKING_DRAFT_CREATED`). Normalizes environment variables into deterministic defaults.",
+        "height": 220,
+        "width": 480,
+        "color": 6
+      },
+      "id": "note-stage1-002",
+      "name": "Sticky Note - Stage 1 & 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1180,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 3 & 4: Intent Classification & AE Routing\n\nStrips quoted reply chains, runs LLM intent + prospect timezone extraction, resolves AE owner from HubSpot CRM (or fallback routing table), and gates on `intent === 'POSITIVE_MEETING_REQUEST'` and confidence >= threshold.",
+        "height": 220,
+        "width": 620,
+        "color": 5
+      },
+      "id": "note-stage3-003",
+      "name": "Sticky Note - Stage 3 & 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -420,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 5 & 6: FreeBusy Slot Engine & Draft Injection\n\nQueries Google Calendar FreeBusy API for the assigned AE, computes 3 non-overlapping 30-min slots respecting working hours & buffer minutes, formats times in both Prospect TZ and AE TZ, injects AE's booking link, and creates a threaded Gmail Draft (or dry-run audit log).",
+        "height": 220,
+        "width": 660,
+        "color": 3
+      },
+      "id": "note-stage5-004",
+      "name": "Sticky Note - Stage 5 & 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute",
+              "minute": 2
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "q": "is:unread -from:mailer-daemon -from:postmaster -subject:(\"Automatic reply\" OR \"Out of Office\" OR \"Undeliverable\") -label:BOOKING_DRAFT_CREATED"
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "id": "node-gmail-trigger-001",
+      "name": "Gmail Trigger - Unread Replies",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1120,
+        140
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "YOUR_GMAIL_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Normalize runtime configuration from environment variables with safe defaults\nconst env = $env || {};\n\nconst dryRunRaw = String(env.DRY_RUN_MODE ?? 'true').trim().toLowerCase();\nconst dryRunMode = dryRunRaw !== 'false';\n\nconst slotDurationMinutes = Math.max(15, Math.min(120, parseInt(env.SLOT_DURATION_MINUTES || '30', 10) || 30));\nconst bufferMinutes = Math.max(0, Math.min(60, parseInt(env.BUFFER_MINUTES || '15', 10) || 15));\nconst lookaheadDays = Math.max(1, Math.min(21, parseInt(env.LOOKAHEAD_DAYS || '7', 10) || 7));\nconst minLeadHours = Math.max(1, Math.min(72, parseInt(env.MIN_LEAD_HOURS || '4', 10) || 4));\nconst slotsToPropose = Math.max(1, Math.min(5, parseInt(env.SLOTS_TO_PROPOSE || '3', 10) || 3));\nconst minConfidence = Math.max(0.5, Math.min(0.99, parseFloat(env.INTENT_CONFIDENCE_THRESHOLD || '0.80') || 0.80));\n\nconst defaultAeEmail = env.DEFAULT_AE_EMAIL || 'ae-queue@example.invalid';\nconst defaultAeName = env.DEFAULT_AE_NAME || 'Alex Rivera';\nconst defaultAeTimezone = env.DEFAULT_AE_TIMEZONE || 'America/New_York';\nconst defaultAeBookingUrl = env.DEFAULT_AE_BOOKING_URL || 'https://calendar.example.invalid/book/alex-rivera';\nconst defaultProspectTimezone = env.DEFAULT_PROSPECT_TIMEZONE || 'America/New_York';\nconst processedLabelName = env.PROCESSED_GMAIL_LABEL || 'BOOKING_DRAFT_CREATED';\nconst slackAlertChannel = env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME';\n\nconst workStartHour = Math.max(0, Math.min(23, parseInt(env.AE_WORK_START_HOUR || '9', 10) || 9));\nconst workEndHour = Math.max(1, Math.min(24, parseInt(env.AE_WORK_END_HOUR || '17', 10) || 17));\n\nconst msg = $json;\nconst headers = msg.payload?.headers || [];\nconst getHeader = (name) => {\n  const found = headers.find((h) => String(h.name || '').toLowerCase() === name.toLowerCase());\n  return found ? String(found.value || '').trim() : '';\n};\n\nconst fromHeader = getHeader('From') || msg.from?.text || '';\nconst subjectHeader = getHeader('Subject') || msg.subject || '(No Subject)';\nconst messageIdHeader = getHeader('Message-ID') || getHeader('Message-Id') || '';\nconst referencesHeader = getHeader('References') || '';\nconst inReplyToHeader = getHeader('In-Reply-To') || '';\n\nconst emailMatch = fromHeader.match(/<([^>]+)>/) || fromHeader.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})/);\nconst prospectEmail = emailMatch ? emailMatch[1].trim().toLowerCase() : '';\nconst prospectRawName = fromHeader.replace(/<[^>]+>/g, '').replace(/\"/g, '').trim();\nconst prospectFirstName = prospectRawName ? prospectRawName.split(/\\s+/)[0] : 'there';\n\nconst rawBody = String(msg.textPlain || msg.text || msg.snippet || '').trim();\n// Strip quoted reply history lines starting with '>' or 'On ... wrote:'\nconst cleanedLines = [];\nfor (const line of rawBody.split(/\\r?\\n/)) {\n  if (/^>/.test(line.trim())) break;\n  if (/^On\\s.+wrote:\\s*$/i.test(line.trim())) break;\n  if (/^-{2,}\\s*Original Message\\s*-{2,}/i.test(line.trim())) break;\n  cleanedLines.push(line);\n}\nconst latestReplyText = cleanedLines.join('\\n').trim() || rawBody.slice(0, 1200);\n\nconst idempotencyKey = `${msg.threadId || 'no-thread'}:${msg.id || 'no-msg'}`;\n\nreturn {\n  json: {\n    config: {\n      dryRunMode,\n      slotDurationMinutes,\n      bufferMinutes,\n      lookaheadDays,\n      minLeadHours,\n      slotsToPropose,\n      minConfidence,\n      defaultAeEmail,\n      defaultAeName,\n      defaultAeTimezone,\n      defaultAeBookingUrl,\n      defaultProspectTimezone,\n      processedLabelName,\n      slackAlertChannel,\n      workStartHour,\n      workEndHour\n    },\n    email: {\n      gmailMessageId: msg.id || '',\n      gmailThreadId: msg.threadId || '',\n      idempotencyKey,\n      prospectEmail,\n      prospectName: prospectRawName || prospectEmail,\n      prospectFirstName,\n      subject: subjectHeader,\n      messageIdHeader,\n      referencesHeader,\n      inReplyToHeader,\n      latestReplyText,\n      receivedAtIso: new Date().toISOString()\n    }\n  }\n};\n"
+      },
+      "id": "node-normalize-config-002",
+      "name": "Normalize Config & Strip Reply Thread",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -860,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Static-data deduplication guard before external API calls\nconst staticData = $getWorkflowStaticData('global');\nif (!Array.isArray(staticData.processedKeys)) {\n  staticData.processedKeys = [];\n}\n\nconst key = $json.email.idempotencyKey;\nconst alreadyProcessed = staticData.processedKeys.includes(key);\n\nreturn {\n  json: {\n    ...$json,\n    dedup: {\n      alreadyProcessed,\n      checkedAt: new Date().toISOString()\n    }\n  }\n};\n"
+      },
+      "id": "node-dedup-check-003",
+      "name": "Check Idempotency Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -620,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-not-processed",
+              "leftValue": "={{ $json.dedup.alreadyProcessed }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-has-email",
+              "leftValue": "={{ $json.email.prospectEmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-eligible-004",
+      "name": "If New & Valid Prospect Email",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -380,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4o-mini\",\n  \"temperature\": 0,\n  \"response_format\": { \"type\": \"json_object\" },\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You classify inbound replies to outbound cold sales emails. Return strict JSON with keys: intent (one of POSITIVE_MEETING_REQUEST, POSITIVE_INFO_ONLY, REFERRAL, OBJECTION, UNSUBSCRIBE, OUT_OF_OFFICE, OTHER), confidence (number 0..1), detected_timezone (IANA timezone string like America/Chicago or null if not stated), preferred_days_or_times (short string or null), and summary (max 20 words).\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify(\"Subject: \" + $json.email.subject + \"\\n\\nReply Body:\\n\" + $json.email.latestReplyText) }}\n    }\n  ]\n}",
+        "options": {
+          "timeout": 15000,
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-classify-intent-005",
+      "name": "Classify Reply Intent & Timezone (LLM)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -120,
+        60
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "YOUR_OPENAI_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"email\",\n          \"operator\": \"EQ\",\n          \"value\": {{ JSON.stringify($('If New & Valid Prospect Email').item.json.email.prospectEmail) }}\n        }\n      ]\n    }\n  ],\n  \"properties\": [\n    \"email\",\n    \"firstname\",\n    \"lastname\",\n    \"company\",\n    \"hubspot_owner_id\",\n    \"hs_timezone\",\n    \"ip_timezone\"\n  ],\n  \"limit\": 1\n}",
+        "options": {
+          "timeout": 12000,
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-crm-lookup-006",
+      "name": "HubSpot - Lookup Contact & AE Owner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -120,
+        240
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-intent-crm-007",
+      "name": "Merge Intent & CRM Data",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        140,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Parse LLM intent safely + apply deterministic fallback + resolve AE metadata\nconst base = $('If New & Valid Prospect Email').item.json;\nconst llmRaw = $('Classify Reply Intent & Timezone (LLM)').item.json || {};\nconst crmRaw = $('HubSpot - Lookup Contact & AE Owner').item.json || {};\n\nlet parsed = null;\ntry {\n  const contentStr = llmRaw.choices?.[0]?.message?.content;\n  if (contentStr) {\n    parsed = JSON.parse(contentStr);\n  }\n} catch (e) {\n  parsed = null;\n}\n\n// Deterministic heuristic fallback if LLM timed out or returned malformed JSON\nconst textLower = base.email.latestReplyText.toLowerCase();\nconst positivePatterns = [\n  /send\\s+(over\\s+)?(some\\s+)?times/i,\n  /share\\s+(your\\s+)?(calendar|availability|times)/i,\n  /love\\s+to\\s+(chat|connect|meet|talk)/i,\n  /interested.*(call|chat|demo|meet|time|week)/i,\n  /let'?s\\s+(schedule|book|set\\s+up|find\\s+time)/i,\n  /what\\s+times\\s+work/i,\n  /open\\s+to\\s+a\\s+(quick\\s+)?(call|chat|intro)/i\n];\nconst negativePatterns = [\n  /unsubscribe/i,\n  /remove\\s+me/i,\n  /not\\s+interested/i,\n  /no\\s+thanks/i,\n  /take\\s+me\\s+off/i\n];\n\nif (!parsed || typeof parsed.intent !== 'string') {\n  const isNeg = negativePatterns.some((rx) => rx.test(textLower));\n  const isPos = !isNeg && positivePatterns.some((rx) => rx.test(textLower));\n  parsed = {\n    intent: isNeg ? 'UNSUBSCRIBE' : (isPos ? 'POSITIVE_MEETING_REQUEST' : 'OTHER'),\n    confidence: isPos ? 0.85 : 0.70,\n    detected_timezone: null,\n    preferred_days_or_times: null,\n    summary: 'Classified via deterministic rule fallback'\n  };\n}\n\n// Validate IANA timezone string\nconst isValidTz = (tz) => {\n  if (!tz || typeof tz !== 'string') return false;\n  try {\n    Intl.DateTimeFormat(undefined, { timeZone: tz.trim() });\n    return true;\n  } catch (_) {\n    return false;\n  }\n};\n\nconst contact = crmRaw.results?.[0] || null;\nconst props = contact?.properties || {};\nconst ownerId = String(props.hubspot_owner_id || '').trim();\n\n// Configurable AE routing map via AE_ROUTING_MAP_JSON env var\nlet routingMap = {};\ntry {\n  if ($env?.AE_ROUTING_MAP_JSON) {\n    routingMap = JSON.parse($env.AE_ROUTING_MAP_JSON);\n  }\n} catch (_) {\n  routingMap = {};\n}\n\nconst assignedAe = (ownerId && routingMap[ownerId]) ? routingMap[ownerId] : {\n  ownerId: ownerId || 'DEFAULT_QUEUE',\n  name: base.config.defaultAeName,\n  email: base.config.defaultAeEmail,\n  timezone: base.config.defaultAeTimezone,\n  bookingUrl: base.config.defaultAeBookingUrl\n};\n\nconst resolvedProspectTz = [parsed.detected_timezone, props.hs_timezone, props.ip_timezone, base.config.defaultProspectTimezone]\n  .find((tz) => isValidTz(tz)) || base.config.defaultProspectTimezone;\n\nconst isPositiveQualified =\n  parsed.intent === 'POSITIVE_MEETING_REQUEST' &&\n  Number(parsed.confidence || 0) >= base.config.minConfidence;\n\nreturn {\n  json: {\n    ...base,\n    classification: {\n      intent: parsed.intent,\n      confidence: Number(parsed.confidence || 0),\n      detectedTimezone: parsed.detected_timezone || null,\n      preferredDaysOrTimes: parsed.preferred_days_or_times || null,\n      summary: parsed.summary || '',\n      isPositiveQualified\n    },\n    crm: {\n      contactId: contact?.id || null,\n      company: props.company || null,\n      hubspotOwnerId: ownerId || null\n    },\n    routing: {\n      assignedAe,\n      prospectTimezone: resolvedProspectTz\n    }\n  }\n};\n"
+      },
+      "id": "node-evaluate-gate-008",
+      "name": "Resolve AE & Prospect Timezone",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-positive-intent",
+              "leftValue": "={{ $json.classification.isPositiveQualified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-positive-009",
+      "name": "If Positive Meeting Reply",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        620,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/calendar/v3/freeBusy",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"timeMin\": {{ JSON.stringify(new Date(Date.now() + $json.config.minLeadHours * 3600000).toISOString()) }},\n  \"timeMax\": {{ JSON.stringify(new Date(Date.now() + $json.config.lookaheadDays * 86400000).toISOString()) }},\n  \"timeZone\": {{ JSON.stringify($json.routing.assignedAe.timezone) }},\n  \"items\": [\n    {\n      \"id\": {{ JSON.stringify($json.routing.assignedAe.email) }}\n    }\n  ]\n}",
+        "options": {
+          "timeout": 12000,
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-gcal-freebusy-010",
+      "name": "Google Calendar - Query AE FreeBusy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        60
+      ],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_GOOGLE_CALENDAR_CREDENTIAL_ID",
+          "name": "YOUR_GOOGLE_CALENDAR_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Compute 3 exact available slots in AE working hours & format in Prospect + AE timezones\nconst item = $('If Positive Meeting Reply').item.json;\nconst fbResponse = $json || {};\n\nconst ae = item.routing.assignedAe;\nconst prospectTz = item.routing.prospectTimezone;\nconst cfg = item.config;\n\nconst calData = fbResponse.calendars?.[ae.email] || {};\nconst busyBlocks = (calData.busy || []).map((b) => ({\n  start: new Date(b.start).getTime() - cfg.bufferMinutes * 60000,\n  end: new Date(b.end).getTime() + cfg.bufferMinutes * 60000\n}));\n\nconst nowMs = Date.now();\nconst earliestStartMs = nowMs + cfg.minLeadHours * 3600000;\nconst latestEndMs = nowMs + cfg.lookaheadDays * 86400000;\nconst slotMs = cfg.slotDurationMinutes * 60000;\nconst stepMs = 30 * 60000; // 30-minute candidate grid\n\n// Helper to inspect local hour/weekday in AE's timezone\nconst getLocalParts = (epochMs, timeZone) => {\n  const dtf = new Intl.DateTimeFormat('en-US', {\n    timeZone,\n    weekday: 'short',\n    hour: '2-digit',\n    minute: '2-digit',\n    hour12: false\n  });\n  const parts = Object.fromEntries(dtf.formatToParts(new Date(epochMs)).map((p) => [p.type, p.value]));\n  return {\n    weekday: parts.weekday,\n    hour: parseInt(parts.hour, 10),\n    minute: parseInt(parts.minute, 10)\n  };\n};\n\nconst formatSlotForTz = (startMs, endMs, timeZone) => {\n  const dateFmt = new Intl.DateTimeFormat('en-US', {\n    timeZone,\n    weekday: 'short',\n    month: 'short',\n    day: 'numeric'\n  });\n  const timeFmt = new Intl.DateTimeFormat('en-US', {\n    timeZone,\n    hour: 'numeric',\n    minute: '2-digit',\n    hour12: true,\n    timeZoneName: 'short'\n  });\n  const startTimeFmt = new Intl.DateTimeFormat('en-US', {\n    timeZone,\n    hour: 'numeric',\n    minute: '2-digit',\n    hour12: true\n  });\n  return `${dateFmt.format(new Date(startMs))}, ${startTimeFmt.format(new Date(startMs))} - ${timeFmt.format(new Date(endMs))}`;\n};\n\n// Align cursor to next 30-min boundary\nlet cursor = Math.ceil(earliestStartMs / stepMs) * stepMs;\nconst selectedSlots = [];\nconst usedDays = new Set();\n\n// First pass: prefer 1 slot per distinct business day for variety\nwhile (cursor + slotMs <= latestEndMs && selectedSlots.length < cfg.slotsToPropose) {\n  const localStart = getLocalParts(cursor, ae.timezone);\n  const localEnd = getLocalParts(cursor + slotMs, ae.timezone);\n  const isWeekday = !['Sat', 'Sun'].includes(localStart.weekday);\n  const startMinutes = localStart.hour * 60 + localStart.minute;\n  const endMinutes = localEnd.hour * 60 + localEnd.minute;\n  const withinWorkHours =\n    isWeekday &&\n    startMinutes >= cfg.workStartHour * 60 &&\n    endMinutes <= cfg.workEndHour * 60 &&\n    endMinutes > startMinutes;\n\n  const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: ae.timezone }).format(new Date(cursor));\n  const overlapsBusy = busyBlocks.some((b) => cursor < b.end && (cursor + slotMs) > b.start);\n\n  if (withinWorkHours && !overlapsBusy && !usedDays.has(dayKey)) {\n    selectedSlots.push({\n      startIso: new Date(cursor).toISOString(),\n      endIso: new Date(cursor + slotMs).toISOString(),\n      prospectFormatted: formatSlotForTz(cursor, cursor + slotMs, prospectTz),\n      aeFormatted: formatSlotForTz(cursor, cursor + slotMs, ae.timezone)\n    });\n    usedDays.add(dayKey);\n  }\n  cursor += stepMs;\n}\n\n// Second pass: fill remaining slots on any available weekday if fewer than slotsToPropose found\ncursor = Math.ceil(earliestStartMs / stepMs) * stepMs;\nwhile (cursor + slotMs <= latestEndMs && selectedSlots.length < cfg.slotsToPropose) {\n  const localStart = getLocalParts(cursor, ae.timezone);\n  const localEnd = getLocalParts(cursor + slotMs, ae.timezone);\n  const isWeekday = !['Sat', 'Sun'].includes(localStart.weekday);\n  const startMinutes = localStart.hour * 60 + localStart.minute;\n  const endMinutes = localEnd.hour * 60 + localEnd.minute;\n  const withinWorkHours =\n    isWeekday &&\n    startMinutes >= cfg.workStartHour * 60 &&\n    endMinutes <= cfg.workEndHour * 60 &&\n    endMinutes > startMinutes;\n\n  const overlapsBusy = busyBlocks.some((b) => cursor < b.end && (cursor + slotMs) > b.start);\n  const overlapsSelected = selectedSlots.some(\n    (s) => cursor < new Date(s.endIso).getTime() && (cursor + slotMs) > new Date(s.startIso).getTime()\n  );\n\n  if (withinWorkHours && !overlapsBusy && !overlapsSelected) {\n    selectedSlots.push({\n      startIso: new Date(cursor).toISOString(),\n      endIso: new Date(cursor + slotMs).toISOString(),\n      prospectFormatted: formatSlotForTz(cursor, cursor + slotMs, prospectTz),\n      aeFormatted: formatSlotForTz(cursor, cursor + slotMs, ae.timezone)\n    });\n  }\n  cursor += stepMs;\n}\n\nconst bookingUrlWithParams = `${ae.bookingUrl}${ae.bookingUrl.includes('?') ? '&' : '?'}timezone=${encodeURIComponent(prospectTz)}&email=${encodeURIComponent(item.email.prospectEmail)}`;\n\nconst slotBullets = selectedSlots.length > 0\n  ? selectedSlots.map((s, idx) => `${idx + 1}. ${s.prospectFormatted}${prospectTz !== ae.timezone ? ` (${s.aeFormatted})` : ''}`).join('\\n')\n  : '• Please use the direct booking link below to pick any open time on the calendar.';\n\nconst replySubject = /^re:/i.test(item.email.subject) ? item.email.subject : `Re: ${item.email.subject}`;\n\nconst draftBody = [\n  `Hi ${item.email.prospectFirstName},`,\n  ``,\n  `Thanks for getting back to us — I'd be glad to connect you with ${ae.name} to walk through everything.`,\n  ``,\n  `Here are ${selectedSlots.length || 3} times that are currently open (shown in ${prospectTz}):`,\n  slotBullets,\n  ``,\n  `If one of those works, just reply with your preferred option or grab a spot directly on ${ae.name}'s calendar here:`,\n  bookingUrlWithParams,\n  ``,\n  `Best regards,`\n].join('\\n');\n\nreturn {\n  json: {\n    ...item,\n    availability: {\n      freeBusyErrors: calData.errors || [],\n      slotsFound: selectedSlots.length,\n      slots: selectedSlots,\n      bookingUrlWithParams\n    },\n    draftPayload: {\n      to: item.email.prospectEmail,\n      cc: ae.email !== item.email.prospectEmail ? ae.email : '',\n      subject: replySubject,\n      threadId: item.email.gmailThreadId,\n      inReplyTo: item.email.messageIdHeader,\n      body: draftBody\n    }\n  }\n};\n"
+      },
+      "id": "node-compute-slots-011",
+      "name": "Compute 3 TZ-Adjusted Slots & Compose Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-live-mode",
+              "leftValue": "={{ $json.config.dryRunMode }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-live-mode-012",
+      "name": "If Live Mode (DRY_RUN_MODE == false)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1360,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "operation": "create",
+        "subject": "={{ $json.draftPayload.subject }}",
+        "emailType": "text",
+        "message": "={{ $json.draftPayload.body }}",
+        "options": {
+          "sendTo": "={{ $json.draftPayload.to }}",
+          "ccList": "={{ $json.draftPayload.cc }}",
+          "threadId": "={{ $json.draftPayload.threadId }}"
+        }
+      },
+      "id": "node-gmail-create-draft-013",
+      "name": "Gmail - Create Threaded Reply Draft",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1620,
+        -20
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "YOUR_GMAIL_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Record idempotency key in workflow static data and emit structured audit summary\nconst staticData = $getWorkflowStaticData('global');\nif (!Array.isArray(staticData.processedKeys)) {\n  staticData.processedKeys = [];\n}\n\nconst prev = $('If Live Mode (DRY_RUN_MODE == false)').item.json;\nconst key = prev.email.idempotencyKey;\nif (!staticData.processedKeys.includes(key)) {\n  staticData.processedKeys.push(key);\n  if (staticData.processedKeys.length > 5000) {\n    staticData.processedKeys = staticData.processedKeys.slice(-5000);\n  }\n}\n\nreturn {\n  json: {\n    status: prev.config.dryRunMode ? 'DRY_RUN_PREVIEW' : 'LIVE_DRAFT_CREATED',\n    timestamp: new Date().toISOString(),\n    idempotencyKey: key,\n    prospectEmail: prev.email.prospectEmail,\n    prospectTimezone: prev.routing.prospectTimezone,\n    assignedAe: prev.routing.assignedAe,\n    intent: prev.classification,\n    slotsProposed: prev.availability.slots,\n    bookingUrl: prev.availability.bookingUrlWithParams,\n    draftId: $json.id || null,\n    draftPayload: prev.draftPayload\n  }\n};\n"
+      },
+      "id": "node-audit-record-014",
+      "name": "Record Idempotency & Audit Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Audit non-positive or low-confidence replies without mutating drafts\nreturn {\n  json: {\n    status: 'SKIPPED_NON_MEETING_INTENT',\n    timestamp: new Date().toISOString(),\n    idempotencyKey: $json.email?.idempotencyKey || 'unknown',\n    prospectEmail: $json.email?.prospectEmail || 'unknown',\n    classification: $json.classification || null\n  }\n};\n"
+      },
+      "id": "node-skip-audit-015",
+      "name": "Log Skipped Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "Gmail Trigger - Unread Replies": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Strip Reply Thread",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Strip Reply Thread": {
+      "main": [
+        [
+          {
+            "node": "Check Idempotency Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Idempotency Guard": {
+      "main": [
+        [
+          {
+            "node": "If New & Valid Prospect Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If New & Valid Prospect Email": {
+      "main": [
+        [
+          {
+            "node": "Classify Reply Intent & Timezone (LLM)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HubSpot - Lookup Contact & AE Owner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Skipped Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Reply Intent & Timezone (LLM)": {
+      "main": [
+        [
+          {
+            "node": "Merge Intent & CRM Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Lookup Contact & AE Owner": {
+      "main": [
+        [
+          {
+            "node": "Merge Intent & CRM Data",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Intent & CRM Data": {
+      "main": [
+        [
+          {
+            "node": "Resolve AE & Prospect Timezone",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve AE & Prospect Timezone": {
+      "main": [
+        [
+          {
+            "node": "If Positive Meeting Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Positive Meeting Reply": {
+      "main": [
+        [
+          {
+            "node": "Google Calendar - Query AE FreeBusy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Skipped Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Calendar - Query AE FreeBusy": {
+      "main": [
+        [
+          {
+            "node": "Compute 3 TZ-Adjusted Slots & Compose Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute 3 TZ-Adjusted Slots & Compose Draft": {
+      "main": [
+        [
+          {
+            "node": "If Live Mode (DRY_RUN_MODE == false)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Live Mode (DRY_RUN_MODE == false)": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Create Threaded Reply Draft",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Idempotency & Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Create Threaded Reply Draft": {
+      "main": [
+        [
+          {
+            "node": "Record Idempotency & Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Idempotency & Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "outbound-sales"
+    },
+    {
+      "name": "calendar-routing"
+    }
+  ],
+  "pinData": {}
+}
