@@ -80,6 +80,8 @@ Speed-to-lead on positive cold email replies directly determines meeting convers
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### Mermaid Execution Diagram
 
 ```mermaid
